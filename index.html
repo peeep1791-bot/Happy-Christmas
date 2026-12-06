@@ -1,0 +1,2204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>ASCII Christmas Tree</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #666e7d;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: manipulation;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // =========================================================================
+  // SEEDED PRNG & MATH HELPERS
+  // =========================================================================
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function() {
+      a |= 0;
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const smoothstep = (e0, e1, x) => {
+    const t = clamp((x - e0) / (e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+  const easeInOut15 = (x) => {
+    const t = clamp(x, 0, 1);
+    return t < 0.5 ? 0.5 * Math.pow(2 * t, 1.5) : 1 - 0.5 * Math.pow(2 * (1 - t), 1.5);
+  };
+  const easeOutCubic = (x) => {
+    const t = clamp(x, 0, 1);
+    return 1 - Math.pow(1 - t, 3);
+  };
+  const easeOutBack = (x) => {
+    const t = clamp(x, 0, 1);
+    const c1 = 1.70158;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  };
+
+  function hash2i(x, y, s) {
+    let h = (Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263) + Math.imul(s | 0, 1442695041)) | 0;
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  }
+
+  // Growth front F(t) and inverse lookup table timeForF
+  function growthFront(t) {
+    const g = clamp((t - 1.8) / 4.35, 0, 1);
+    return easeInOut15(g) * 1.12;
+  }
+
+  const TIME_FOR_F = new Float32Array(1001);
+  {
+    let lastT = 1.8;
+    for (let i = 0; i <= 1000; i++) {
+      const target = i / 1000;
+      let lo = lastT, hi = 6.15;
+      for (let k = 0; k < 18; k++) {
+        const mid = (lo + hi) * 0.5;
+        if (growthFront(mid) < target) lo = mid;
+        else hi = mid;
+      }
+      TIME_FOR_F[i] = hi;
+      lastT = hi;
+    }
+  }
+  function appearTimeForF(f) {
+    const idx = clamp((f * 1000) | 0, 0, 1000);
+    return TIME_FOR_F[idx];
+  }
+
+  // Rainbow hue ramp (no wrap through red)
+  const HUE_RAMP = [318, 282, 228, 190, 150, 56, 38, 56, 150, 190, 228, 282, 318];
+  function sampleRainbowHue(u) {
+    const w = ((u % 1) + 1) % 1;
+    const pos = w * (HUE_RAMP.length - 1);
+    const i = Math.floor(pos);
+    const frac = pos - i;
+    return lerp(HUE_RAMP[i], HUE_RAMP[Math.min(i + 1, HUE_RAMP.length - 1)], frac);
+  }
+  function lightHsl(hue, flash, twinkle, isGold) {
+    if (flash > 0.01) {
+      const l = Math.round(lerp(62, 98, flash));
+      const s = Math.round(lerp(isGold ? 66 : 92, 25, flash));
+      return `hsl(${Math.round(hue)},${s}%,${l}%)`;
+    }
+    let s = 100;
+    let l = 55 + twinkle * 9;
+    if (isGold) {
+      s = 66;
+      l = 52 + twinkle * 8;
+    } else if (hue >= 34 && hue <= 64) {
+      s = 68;
+      l = 52 + twinkle * 7;
+    }
+    return `hsl(${Math.round(hue)},${s}%,${Math.round(l)}%)`;
+  }
+
+  // =========================================================================
+  // CANVAS & CHARACTER GRID LAYOUT
+  // =========================================================================
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const offCanvas = document.createElement('canvas');
+  const offCtx = offCanvas.getContext('2d');
+
+  const STAGE_COLS = 124;
+  const AR = 1 / 1.62;
+  const TILT = 0.17 * AR;
+  const MAX_R = 0.32 * STAGE_COLS;
+  const DISC_RX = 0.8 * STAGE_COLS;
+  const DISC_RY_FACTOR = AR * 0.28;
+
+  let W = 0, H = 0, dpr = 1;
+  let PW = 0, CW = 0, CH = 0;
+  let totalCols = 0, rows = 0;
+  let originX = 0, originY = 0;
+  let cx = 0;
+  let floorRow = 0, baseRow = 0, tipRow = 0, treeHeight = 0, starRow = 0;
+  let fontStr = '';
+  let bgGrad = null;
+
+  let charBuf = new Uint16Array(0);
+  let colorBuf = [];
+  let depthBuf = new Float32Array(0);
+
+  function resize() {
+    W = window.innerWidth;
+    H = window.innerHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    offCanvas.width = canvas.width;
+    offCanvas.height = canvas.height;
+
+    PW = Math.min(W, H * 9 / 16);
+    CW = PW / STAGE_COLS;
+    CH = CW * 1.62;
+    rows = Math.max(1, Math.floor(H / CH));
+    totalCols = Math.max(STAGE_COLS, Math.ceil(W / CW) + 2);
+    if ((totalCols & 1) !== 0) totalCols += 1;
+
+    originX = (W - totalCols * CW) * 0.5;
+    originY = (H - rows * CH) * 0.5;
+    cx = totalCols * 0.5;
+
+    floorRow = rows * 0.845;
+    baseRow = rows * 0.698;
+    tipRow = rows * 0.273;
+    treeHeight = baseRow - tipRow;
+    starRow = tipRow - 2;
+
+    fontStr = `bold ${(0.95 * CH).toFixed(2)}px Menlo, Consolas, "DejaVu Sans Mono", monospace`;
+
+    const size = totalCols * rows;
+    charBuf = new Uint16Array(size);
+    colorBuf = new Array(size);
+    depthBuf = new Float32Array(size);
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    offCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    offCtx.font = fontStr;
+    offCtx.textAlign = 'center';
+    offCtx.textBaseline = 'middle';
+
+    bgGrad = ctx.createLinearGradient(0, 0, 0, H);
+    bgGrad.addColorStop(0, '#323a47');
+    bgGrad.addColorStop(0.55, '#394250');
+    bgGrad.addColorStop(0.86, '#4b5463');
+    bgGrad.addColorStop(1, '#666e7d');
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function clearGrid() {
+    charBuf.fill(0);
+    depthBuf.fill(-1e9);
+  }
+
+  function put(col, row, code, color, z) {
+    const c = Math.round(col);
+    const r = Math.round(row);
+    if (c < 0 || c >= totalCols || r < 0 || r >= rows) return;
+    const idx = r * totalCols + c;
+    if (z >= depthBuf[idx]) {
+      depthBuf[idx] = z;
+      charBuf[idx] = code;
+      colorBuf[idx] = color;
+    }
+  }
+
+  function sprinkleHalo(sx, sy, radiusCols, hue, sat, light, intensity, timeBucket) {
+    const rx = Math.ceil(radiusCols);
+    const ry = Math.ceil(radiusCols * AR);
+    const c0 = Math.round(sx);
+    const r0 = Math.round(sy);
+    for (let dy = -ry; dy <= ry; dy++) {
+      const r = r0 + dy;
+      if (r < 0 || r >= rows) continue;
+      for (let dx = -rx; dx <= rx; dx++) {
+        const c = c0 + dx;
+        if (c < 0 || c >= totalCols) continue;
+        const idx = r * totalCols + c;
+        if (charBuf[idx] !== 0) continue;
+        const dist = Math.hypot(dx, dy / AR);
+        if (dist < 0.7 || dist > radiusCols) continue;
+        const norm = dist / radiusCols;
+        const prob = Math.pow(1 - norm, 2.2) * 0.58 * intensity;
+        const h = hash2i(c, r, timeBucket);
+        if (h < prob) {
+          let code = 46;
+          if (norm < 0.38) code = 43;
+          else if (norm < 0.7) code = 58;
+          const a = clamp((1 - norm) * 0.78 * intensity, 0.12, 0.82);
+          charBuf[idx] = code;
+          colorBuf[idx] = `hsla(${Math.round(hue)},${Math.round(sat)}%,${Math.round(light)}%,${a.toFixed(2)})`;
+          depthBuf[idx] = -9999;
+        }
+      }
+    }
+  }
+
+  // =========================================================================
+  // PRE-GENERATED SCENE DATA (SEEDED, ZERO PER-FRAME ALLOCATION)
+  // =========================================================================
+
+  // 1. Snow (230 flakes)
+  const SNOW_COUNT = 230;
+  const snowX = new Float32Array(SNOW_COUNT);
+  const snowY0 = new Float32Array(SNOW_COUNT);
+  const snowSpd = new Float32Array(SNOW_COUNT);
+  const snowSwayA = new Float32Array(SNOW_COUNT);
+  const snowSwayF = new Float32Array(SNOW_COUNT);
+  const snowPhase = new Float32Array(SNOW_COUNT);
+  const snowCol = new Array(SNOW_COUNT);
+  {
+    const rng = mulberry32(1001);
+    for (let i = 0; i < SNOW_COUNT; i++) {
+      const depth = rng();
+      snowX[i] = rng();
+      snowY0[i] = rng();
+      snowSpd[i] = lerp(0.015, 0.05, depth);
+      snowSwayA[i] = lerp(0.35, 1.15, rng());
+      snowSwayF[i] = lerp(0.4, 1.05, rng());
+      snowPhase[i] = rng() * Math.PI * 2;
+      const alpha = lerp(0.22, 1.0, Math.pow(depth, 0.85));
+      snowCol[i] = `rgba(248,250,255,${alpha.toFixed(2)})`;
+    }
+  }
+
+  // 2. Impact sparks (80 sparks)
+  const IMPACT_SPARKS = 80;
+  const impVx = new Float32Array(IMPACT_SPARKS);
+  const impVz = new Float32Array(IMPACT_SPARKS);
+  const impVy = new Float32Array(IMPACT_SPARKS);
+  const impLife = new Float32Array(IMPACT_SPARKS);
+  const impHue = new Float32Array(IMPACT_SPARKS);
+  {
+    const rng = mulberry32(2025);
+    for (let i = 0; i < IMPACT_SPARKS; i++) {
+      const ang = rng() * Math.PI * 2;
+      const spd = lerp(12, 58, Math.pow(rng(), 0.7));
+      impVx[i] = Math.sin(ang) * spd;
+      impVz[i] = Math.cos(ang) * spd;
+      impVy[i] = lerp(14, 42, rng());
+      impLife[i] = lerp(0.55, 0.98, rng());
+      impHue[i] = lerp(38, 52, rng());
+    }
+  }
+
+  // 3. Tree structure & 150,000 body points + 5,000 light points
+  const TIERS = [
+    { f0: 0.00, f1: 0.255, relR: 1.08, lobes: 13, droop: 6.2, lobeDepth: 0.24 },
+    { f0: 0.195, f1: 0.435, relR: 0.80, lobes: 11, droop: 5.4, lobeDepth: 0.27 },
+    { f0: 0.375, f1: 0.595, relR: 0.62, lobes: 9, droop: 4.5, lobeDepth: 0.30 },
+    { f0: 0.545, f1: 0.745, relR: 0.46, lobes: 8, droop: 3.6, lobeDepth: 0.33 },
+    { f0: 0.700, f1: 0.880, relR: 0.32, lobes: 7, droop: 2.7, lobeDepth: 0.36 },
+    { f0: 0.840, f1: 1.000, relR: 0.19, lobes: 6, droop: 1.8, lobeDepth: 0.40 }
+  ];
+
+  // Per-tier lobe parameters
+  const tierLobeLen = [];
+  const tierLobeShade = [];
+  const tierLobeDroop = [];
+  const tierPhase = new Float32Array(TIERS.length);
+  {
+    const rng = mulberry32(3033);
+    for (let ti = 0; ti < TIERS.length; ti++) {
+      const n = TIERS[ti].lobes;
+      tierPhase[ti] = rng() * Math.PI * 2;
+      const lens = new Float32Array(n);
+      const shades = new Float32Array(n);
+      const droops = new Float32Array(n);
+      for (let k = 0; k < n; k++) {
+        lens[k] = lerp(0.80, 1.18, rng());
+        shades[k] = lerp(-0.14, 0.14, rng());
+        droops[k] = lerp(0.78, 1.25, rng());
+      }
+      tierLobeLen.push(lens);
+      tierLobeShade.push(shades);
+      tierLobeDroop.push(droops);
+    }
+  }
+
+  function evalLobe(ti, angle) {
+    const tier = TIERS[ti];
+    const n = tier.lobes;
+    const u = ((((angle + tierPhase[ti]) / (Math.PI * 2)) % 1) + 1) % 1;
+    const pos = u * n;
+    const idx = Math.floor(pos) % n;
+    const frac = pos - Math.floor(pos);
+    const wave = Math.pow(Math.sin(frac * Math.PI), 1.35);
+    const d = tier.lobeDepth;
+    const lenMul = (1 - d) + d * wave * tierLobeLen[ti][idx];
+    const shadeOff = tierLobeShade[ti][idx] * wave;
+    const droopMul = tierLobeDroop[ti][idx] * (0.75 + 0.35 * wave);
+    return { lenMul, shadeOff, droopMul };
+  }
+
+  function treeOuterRadiusAt(f) {
+    let best = 0;
+    for (let ti = 0; ti < TIERS.length; ti++) {
+      const t = TIERS[ti];
+      if (f >= t.f0 && f <= t.f1) {
+        const lf = (f - t.f0) / (t.f1 - t.f0);
+        const taper = ti === TIERS.length - 1 ? (1 - lf) : (1 - 0.52 * lf);
+        const r = t.relR * MAX_R * taper;
+        if (r > best) best = r;
+      }
+    }
+    return best;
+  }
+
+  const BODY_COUNT = 150000;
+  const ptF = new Float32Array(BODY_COUNT);
+  const ptR = new Float32Array(BODY_COUNT);
+  const ptSinA = new Float32Array(BODY_COUNT);
+  const ptCosA = new Float32Array(BODY_COUNT);
+  const ptDroop = new Float32Array(BODY_COUNT);
+  const ptBaseShade = new Float32Array(BODY_COUNT);
+  const ptFrost = new Float32Array(BODY_COUNT);
+  const ptHue = new Float32Array(BODY_COUNT);
+  const ptJitter = new Float32Array(BODY_COUNT);
+  const ptTier = new Uint8Array(BODY_COUNT);
+  const ptRimTip = new Uint8Array(BODY_COUNT);
+  const ptAppearT = new Float32Array(BODY_COUNT);
+  const ptLightHue = new Float32Array(BODY_COUNT);
+
+  {
+    const rng = mulberry32(4049);
+    const weights = [0.29, 0.23, 0.18, 0.13, 0.10, 0.07];
+    const cumW = [];
+    let s = 0;
+    for (let i = 0; i < weights.length; i++) {
+      s += weights[i];
+      cumW.push(s);
+    }
+
+    for (let i = 0; i < BODY_COUNT; i++) {
+      const pick = rng();
+      let ti = 0;
+      while (ti < TIERS.length - 1 && pick > cumW[ti]) ti++;
+      const tier = TIERS[ti];
+      const isCore = rng() < 0.30;
+
+      const angle = rng() * Math.PI * 2;
+      const lobe = evalLobe(ti, angle);
+
+      let lf, radFrac;
+      if (isCore) {
+        lf = rng();
+        radFrac = lerp(0.06, 0.62, Math.sqrt(rng()));
+      } else {
+        const ringIdx = (rng() * 4) | 0;
+        const ringCenter = (ringIdx + 0.35) / 4.1;
+        lf = clamp(ringCenter + (rng() - 0.5) * 0.24, 0, 1);
+        radFrac = Math.pow(rng(), 0.52);
+      }
+
+      const f = lerp(tier.f0, tier.f1, lf);
+      const taper = ti === TIERS.length - 1 ? (1 - lf * 0.96) : (1 - 0.54 * lf);
+      const maxTierR = tier.relR * MAX_R * taper * lobe.lenMul;
+      const r = maxTierR * radFrac;
+
+      const droop = Math.pow(radFrac, 1.85) * tier.droop * (1 - 0.48 * lf) * lobe.droopMul;
+
+      let baseShade;
+      if (isCore) {
+        baseShade = lerp(0.05, 0.24, radFrac) * (1 - 0.55 * lf);
+      } else {
+        const tipBright = lerp(0.18, 0.92, Math.pow(radFrac, 1.25));
+        const shadowBand = ti < TIERS.length - 1
+          ? lerp(1.0, 0.14, smoothstep(0.42, 0.98, lf))
+          : lerp(1.0, 0.55, smoothstep(0.65, 1.0, lf));
+        const streak = Math.sin(angle * tier.lobes * 4.0 + ti * 1.7) * 0.11;
+        baseShade = clamp((tipBright + lobe.shadeOff + streak) * shadowBand, 0.04, 1.0);
+      }
+
+      let frost = 0;
+      if (!isCore && radFrac > 0.72 && lf < 0.75) {
+        const clump = 0.5 + 0.5 * Math.sin(angle * (tier.lobes * 1.5) + ti * 2.3 + Math.sin(angle * 3.0) * 1.2);
+        if (clump > 0.52) {
+          frost = clamp((radFrac - 0.72) / 0.28, 0, 1) * clamp((clump - 0.52) / 0.48, 0, 1);
+        }
+      }
+
+      ptF[i] = f;
+      ptR[i] = r;
+      ptSinA[i] = Math.sin(angle);
+      ptCosA[i] = Math.cos(angle);
+      ptDroop[i] = droop;
+      ptBaseShade[i] = baseShade;
+      ptFrost[i] = frost;
+      ptHue[i] = 150 + (rng() - 0.5) * 12;
+      ptJitter[i] = (rng() - 0.5) * 0.16;
+      ptTier[i] = ti;
+      ptRimTip[i] = (!isCore && lf < 0.22 && radFrac > 0.86) ? 1 : 0;
+      ptAppearT[i] = appearTimeForF(f);
+      ptLightHue[i] = sampleRainbowHue(angle / (Math.PI * 2) + ti * 0.17);
+    }
+  }
+
+  // 4. Tree Light Points (5,000 points along bottom rims of tiers)
+  const LIGHT_COUNT = 5000;
+  const ltF = new Float32Array(LIGHT_COUNT);
+  const ltR = new Float32Array(LIGHT_COUNT);
+  const ltSinA = new Float32Array(LIGHT_COUNT);
+  const ltCosA = new Float32Array(LIGHT_COUNT);
+  const ltDroop = new Float32Array(LIGHT_COUNT);
+  const ltHue = new Float32Array(LIGHT_COUNT);
+  const ltIsGold = new Uint8Array(LIGHT_COUNT);
+  const ltHitT = new Float32Array(LIGHT_COUNT);
+  const ltPhase = new Float32Array(LIGHT_COUNT);
+  const ltGlyphIdx = new Uint8Array(LIGHT_COUNT);
+  const LIGHT_GLYPHS = [64, 111, 42, 48];
+  const TIER_LIT_TIME = new Float32Array(TIERS.length);
+  TIER_LIT_TIME.fill(99);
+
+  {
+    const rng = mulberry32(5051);
+    const weights = [0.28, 0.22, 0.18, 0.14, 0.11, 0.07];
+    const cumW = [];
+    let s = 0;
+    for (let i = 0; i < weights.length; i++) {
+      s += weights[i];
+      cumW.push(s);
+    }
+
+    let placed = 0;
+    while (placed < LIGHT_COUNT) {
+      const pick = rng();
+      let ti = 0;
+      while (ti < TIERS.length - 1 && pick > cumW[ti]) ti++;
+      const tier = TIERS[ti];
+
+      const angle = rng() * Math.PI * 2;
+      const segHash = Math.sin(angle * 7.0 + ti * 3.1) * 0.5 + Math.cos(angle * 11.0 - ti * 1.9) * 0.5;
+      if (segHash < -0.34) continue;
+
+      const isGold = rng() < 0.13 ? 1 : 0;
+      const lobe = evalLobe(ti, angle);
+      const lf = rng() * 0.09;
+      const f = lerp(tier.f0, tier.f1, lf);
+      const taper = ti === TIERS.length - 1 ? (1 - lf * 0.96) : (1 - 0.54 * lf);
+      const radFrac = isGold ? lerp(0.84, 0.93, rng()) : lerp(0.94, 1.03, rng());
+      const r = tier.relR * MAX_R * taper * lobe.lenMul * radFrac;
+      const droop = Math.pow(Math.min(1, radFrac), 1.85) * tier.droop * (1 - 0.48 * lf) * lobe.droopMul;
+
+      const uBase = (1 - f) * 0.96;
+      const cometAngAtF = uBase * 8 * Math.PI;
+      const dAng = (((angle - cometAngAtF) % Math.PI) + Math.PI) % Math.PI;
+      const uHit = clamp(uBase + dAng / (8 * Math.PI), 0, 0.995);
+      const hitT = 5.95 + uHit * 3.0;
+
+      if (hitT < TIER_LIT_TIME[ti]) TIER_LIT_TIME[ti] = hitT;
+
+      ltF[placed] = f;
+      ltR[placed] = r;
+      ltSinA[placed] = Math.sin(angle);
+      ltCosA[placed] = Math.cos(angle);
+      ltDroop[placed] = droop;
+      ltHue[placed] = isGold ? lerp(38, 46, rng()) : sampleRainbowHue(angle / (Math.PI * 2) + ti * 0.17);
+      ltIsGold[placed] = isGold;
+      ltHitT[placed] = hitT;
+      ltPhase[placed] = rng() * Math.PI * 2;
+      ltGlyphIdx[placed] = (rng() * 4) | 0;
+      placed++;
+    }
+  }
+
+  // 5. Red Baubles (2 to 5 per tier hanging under rim)
+  const baubles = [];
+  {
+    const rng = mulberry32(6067);
+    const counts = [5, 4, 4, 3, 3, 2];
+    for (let ti = 0; ti < TIERS.length; ti++) {
+      const tier = TIERS[ti];
+      const cnt = counts[ti];
+      const baseOff = rng() * Math.PI * 2;
+      for (let k = 0; k < cnt; k++) {
+        const angle = baseOff + (k / cnt) * Math.PI * 2 + (rng() - 0.5) * 0.35;
+        const lobe = evalLobe(ti, angle);
+        const f = tier.f0 + 0.015;
+        const r = tier.relR * MAX_R * lobe.lenMul * 0.92;
+        const droop = tier.droop * lobe.droopMul + 1.2;
+        baubles.push({
+          f,
+          r,
+          sinA: Math.sin(angle),
+          cosA: Math.cos(angle),
+          droop,
+          appearT: appearTimeForF(f) + 0.18
+        });
+      }
+    }
+  }
+
+  // 6. Growth Ring Sparks (54 pastel sparks)
+  const RING_SPARKS = 54;
+  const rsPhase = new Float32Array(RING_SPARKS);
+  const rsAng = new Float32Array(RING_SPARKS);
+  const rsOutSpd = new Float32Array(RING_SPARKS);
+  const rsFall = new Float32Array(RING_SPARKS);
+  const rsHue = new Float32Array(RING_SPARKS);
+  {
+    const rng = mulberry32(7079);
+    for (let i = 0; i < RING_SPARKS; i++) {
+      rsPhase[i] = rng();
+      rsAng[i] = rng() * Math.PI * 2;
+      rsOutSpd[i] = lerp(6, 22, rng());
+      rsFall[i] = lerp(10, 26, rng());
+      rsHue[i] = sampleRainbowHue(rng());
+    }
+  }
+
+  // 7. Five Gifts (2,400 points each)
+  const GIFT_DEFS = [
+    { name: 'big',    w: 11.5, h: 10.5, d: 11.5, dist: 0.96, ang: 0.45,  boxH: 354, boxS: 78, ribH: 44, ribS: 72 },
+    { name: 'small',  w: 7.5,  h: 7.0,  d: 7.5,  dist: 1.06, ang: 1.72,  boxH: 43,  boxS: 68, ribH: 354, ribS: 82 },
+    { name: 'flat',   w: 13.5, h: 6.2,  d: 10.5, dist: 1.02, ang: 2.98,  boxH: 145, boxS: 64, ribH: 44, ribS: 72 },
+    { name: 'tall',   w: 7.4,  h: 13.0, d: 7.4,  dist: 0.94, ang: 4.25,  boxH: 215, boxS: 72, ribH: 44, ribS: 72 },
+    { name: 'medium', w: 9.8,  h: 8.8,  d: 9.4,  dist: 1.08, ang: 5.45,  boxH: 312, boxS: 68, ribH: 44, ribS: 72 }
+  ];
+
+  const PTS_PER_GIFT = 2400;
+  const gifts = [];
+  {
+    const rng = mulberry32(8081);
+    for (let gi = 0; gi < GIFT_DEFS.length; gi++) {
+      const def = GIFT_DEFS[gi];
+      const lx = new Float32Array(PTS_PER_GIFT);
+      const ly = new Float32Array(PTS_PER_GIFT);
+      const lz = new Float32Array(PTS_PER_GIFT);
+      const nx = new Float32Array(PTS_PER_GIFT);
+      const ny = new Float32Array(PTS_PER_GIFT);
+      const nz = new Float32Array(PTS_PER_GIFT);
+      const kind = new Uint8Array(PTS_PER_GIFT);
+      const jit = new Float32Array(PTS_PER_GIFT);
+
+      const hw = def.w * 0.5;
+      const hd = def.d * 0.5;
+      const hh = def.h;
+      const ribW = Math.min(def.w, def.d) * 0.16;
+
+      for (let i = 0; i < PTS_PER_GIFT; i++) {
+        let px = 0, py = 0, pz = 0, pnx = 0, pny = 0, pnz = 0, k = 0;
+        const rPick = rng();
+        if (rPick < 0.08) {
+          const side = rng() < 0.5 ? -1 : 1;
+          const tA = rng() * Math.PI * 2;
+          const loopR = Math.min(hw, hd) * 0.36;
+          px = side * (loopR * 0.7 + Math.cos(tA) * loopR * 0.7);
+          py = hh + Math.abs(Math.sin(tA)) * loopR * 0.85 + 0.2;
+          pz = (rng() - 0.5) * ribW * 0.9;
+          pnx = side * 0.4;
+          pny = 0.85;
+          pnz = 0.2;
+          k = 3;
+        } else if (rPick < 0.30) {
+          px = (rng() - 0.5) * def.w;
+          py = hh;
+          pz = (rng() - 0.5) * def.d;
+          pny = 1;
+          k = (Math.abs(px) < ribW || Math.abs(pz) < ribW) ? 2 : 0;
+        } else {
+          const face = ((rPick - 0.30) / 0.70 * 4) | 0;
+          py = rng() * hh;
+          if (face === 0) {
+            px = (rng() - 0.5) * def.w; pz = hd; pnz = 1;
+            k = Math.abs(px) < ribW ? 1 : 0;
+          } else if (face === 1) {
+            px = (rng() - 0.5) * def.w; pz = -hd; pnz = -1;
+            k = Math.abs(px) < ribW ? 1 : 0;
+          } else if (face === 2) {
+            px = hw; pz = (rng() - 0.5) * def.d; pnx = 1;
+            k = Math.abs(pz) < ribW ? 1 : 0;
+          } else {
+            px = -hw; pz = (rng() - 0.5) * def.d; pnx = -1;
+            k = Math.abs(pz) < ribW ? 1 : 0;
+          }
+        }
+        lx[i] = px; ly[i] = py; lz[i] = pz;
+        nx[i] = pnx; ny[i] = pny; nz[i] = pnz;
+        kind[i] = k;
+        jit[i] = (rng() - 0.5) * 0.14;
+      }
+
+      gifts.push({
+        def,
+        startT: 9.05 + gi * 0.26,
+        yaw: gi * 0.65 + 0.3,
+        lx, ly, lz, nx, ny, nz, kind, jit
+      });
+    }
+  }
+
+  // 8. Pastel Dust (170 motes)
+  const DUST_COUNT = 170;
+  const dustAng0 = new Float32Array(DUST_COUNT);
+  const dustF0 = new Float32Array(DUST_COUNT);
+  const dustRadOff = new Float32Array(DUST_COUNT);
+  const dustSpd = new Float32Array(DUST_COUNT);
+  const dustHue = new Float32Array(DUST_COUNT);
+  const dustGlyph = new Uint16Array(DUST_COUNT);
+  const DUST_CHARS = [46, 43, 42];
+  {
+    const rng = mulberry32(9091);
+    for (let i = 0; i < DUST_COUNT; i++) {
+      dustAng0[i] = rng() * Math.PI * 2;
+      dustF0[i] = rng();
+      dustRadOff[i] = lerp(1.05, 1.48, rng());
+      dustSpd[i] = lerp(0.055, 0.12, rng());
+      dustHue[i] = sampleRainbowHue(rng());
+      dustGlyph[i] = DUST_CHARS[(rng() * 3) | 0];
+    }
+  }
+
+  // 9. Disc rim gold motes (24 motes)
+  const RIM_MOTES = 24;
+  const rmAng = new Float32Array(RIM_MOTES);
+  const rmPhase = new Float32Array(RIM_MOTES);
+  const rmSpd = new Float32Array(RIM_MOTES);
+  {
+    const rng = mulberry32(9551);
+    for (let i = 0; i < RIM_MOTES; i++) {
+      rmAng[i] = rng() * Math.PI * 2;
+      rmPhase[i] = rng();
+      rmSpd[i] = lerp(0.22, 0.45, rng());
+    }
+  }
+
+  // =========================================================================
+  // 2D SDF REINDEER GEOMETRY & DIMMING MASK
+  // =========================================================================
+  function sdCapsule(px, py, ax, ay, bx, by, ra, rb) {
+    const pax = px - ax, pay = py - ay;
+    const bax = bx - ax, bay = by - ay;
+    const h = clamp((pax * bax + pay * bay) / (bax * bax + bay * bay + 1e-6), 0, 1);
+    const dx = pax - bax * h;
+    const dy = pay - bay * h;
+    return Math.hypot(dx, dy) - lerp(ra, rb, h);
+  }
+
+  function sdRotEllipse(px, py, ex, ey, rx, ry, ang) {
+    const c = Math.cos(ang), s = Math.sin(ang);
+    const dx = px - ex, dy = py - ey;
+    const lx = dx * c + dy * s;
+    const ly = -dx * s + dy * c;
+    const k0 = Math.hypot(lx / rx, ly / ry);
+    if (k0 < 1e-5) return -Math.min(rx, ry);
+    const k1 = Math.hypot(lx / (rx * rx), ly / (ry * ry));
+    return k0 * (k0 - 1) / k1;
+  }
+
+  function smin(a, b, k) {
+    const h = clamp(0.5 + 0.5 * (b - a) / k, 0, 1);
+    return lerp(b, a, h) - k * h * (1 - h);
+  }
+
+  function evalFrontLeg(phase) {
+    const poses = [
+      { u: 0.95, l: 0.35 },
+      { u: 0.18, l: 0.05 },
+      { u: -0.78, l: -1.15 },
+      { u: 0.35, l: -1.45 }
+    ];
+    const p = ((phase % 1) + 1) % 1 * 4;
+    const i0 = Math.floor(p) % 4;
+    const i1 = (i0 + 1) % 4;
+    const f = smoothstep(0, 1, p - Math.floor(p));
+    return {
+      u: lerp(poses[i0].u, poses[i1].u, f),
+      l: lerp(poses[i0].l, poses[i1].l, f)
+    };
+  }
+
+  function evalHindLeg(phase) {
+    const poses = [
+      { u: 0.72, l: -0.15 },
+      { u: 0.05, l: -0.55 },
+      { u: -0.88, l: -1.18 },
+      { u: 0.15, l: -1.05 }
+    ];
+    const p = ((phase % 1) + 1) % 1 * 4;
+    const i0 = Math.floor(p) % 4;
+    const i1 = (i0 + 1) % 4;
+    const f = smoothstep(0, 1, p - Math.floor(p));
+    return {
+      u: lerp(poses[i0].u, poses[i1].u, f),
+      l: lerp(poses[i0].l, poses[i1].l, f)
+    };
+  }
+
+  function buildDeerPose(t) {
+    const p = (t * 1.05) % 1;
+    const w = p * Math.PI * 2;
+    const bob = Math.sin(w) * 0.75;
+    const headBob = Math.sin(w - 0.6) * 0.45;
+    const tailBob = Math.sin(w + 0.8) * 0.5;
+
+    const fl = evalFrontLeg(p);
+    const fr = evalFrontLeg(p + 0.5);
+    const bl = evalHindLeg(p + 0.5);
+    const br = evalHindLeg(p);
+
+    const makeLeg = (hx, hy, angs, L1, L2) => {
+      const kx = hx + Math.sin(angs.u) * L1;
+      const ky = hy + Math.cos(angs.u) * L1;
+      const fx = kx + Math.sin(angs.l) * L2;
+      const fy = ky + Math.cos(angs.l) * L2;
+      return { hx, hy, kx, ky, fx, fy };
+    };
+
+    const frontHipX = 4.6, frontHipY = 0.8 + bob;
+    const backHipX = -5.4, backHipY = 0.6 + bob;
+
+    return {
+      bob,
+      headBob,
+      tailBob,
+      legs: [
+        makeLeg(frontHipX + 0.5, frontHipY, fr, 4.6, 4.8),
+        makeLeg(frontHipX - 0.5, frontHipY + 0.2, fl, 4.5, 4.7),
+        makeLeg(backHipX + 0.5, backHipY, br, 4.8, 5.2),
+        makeLeg(backHipX - 0.5, backHipY + 0.2, bl, 4.7, 5.1)
+      ]
+    };
+  }
+
+  function evalDeerSDF(x, y, pose) {
+    const b = pose.bob;
+    const hb = pose.headBob;
+
+    let d = sdRotEllipse(x, y, 4.2, -0.4 + b, 3.6, 2.7, -0.18);
+    d = smin(d, sdRotEllipse(x, y, -0.5, 0.2 + b, 4.6, 2.35, 0.05), 1.4);
+    d = smin(d, sdRotEllipse(x, y, -5.2, -0.3 + b, 3.5, 2.55, 0.16), 1.4);
+
+    const n1x = 5.6, n1y = -1.6 + b;
+    const n2x = 7.8, n2y = -4.6 + b * 0.7 + hb * 0.5;
+    const n3x = 9.2, n3y = -7.2 + hb;
+    d = smin(d, sdCapsule(x, y, n1x, n1y, n2x, n2y, 2.0, 1.55), 0.9);
+    d = smin(d, sdCapsule(x, y, n2x, n2y, n3x, n3y, 1.5, 1.25), 0.7);
+
+    const hx = 10.2, hy = -7.7 + hb;
+    d = smin(d, sdRotEllipse(x, y, hx, hy, 2.2, 1.35, 0.18), 0.5);
+    d = smin(d, sdCapsule(x, y, hx + 1.0, hy + 0.2, hx + 3.6, hy + 1.0, 1.05, 0.62), 0.4);
+
+    d = Math.min(d, sdCapsule(x, y, hx - 1.2, hy - 0.8, hx - 2.9, hy - 2.6, 0.55, 0.22));
+    d = smin(d, sdCapsule(x, y, -8.2, -1.2 + b, -10.4, -2.9 + b + pose.tailBob * 0.4, 0.95, 0.35), 0.5);
+
+    const ax0 = hx - 0.5, ay0 = hy - 1.0;
+    for (let aIdx = 0; aIdx < 2; aIdx++) {
+      const ox = aIdx * -0.9;
+      const oy = aIdx * 0.35;
+      const sx = ax0 + ox, sy = ay0 + oy;
+      const m1x = sx - 1.5, m1y = sy - 3.6;
+      const m2x = sx + 0.4, m2y = sy - 6.8;
+      d = Math.min(d, sdCapsule(x, y, sx, sy, m1x, m1y, 0.36, 0.30));
+      d = Math.min(d, sdCapsule(x, y, m1x, m1y, m2x, m2y, 0.30, 0.20));
+      d = Math.min(d, sdCapsule(x, y, sx - 0.4, sy - 1.5, sx + 1.8, sy - 2.6, 0.24, 0.14));
+      d = Math.min(d, sdCapsule(x, y, m1x, m1y, m1x + 2.3, m1y - 1.7, 0.24, 0.14));
+      d = Math.min(d, sdCapsule(x, y, m1x + 0.8, m1y - 1.8, m1x - 1.4, m1y - 3.4, 0.22, 0.14));
+    }
+
+    for (let i = 0; i < 4; i++) {
+      const leg = pose.legs[i];
+      d = smin(d, sdCapsule(x, y, leg.hx, leg.hy, leg.kx, leg.ky, 1.05, 0.65), 0.55);
+      d = Math.min(d, sdCapsule(x, y, leg.kx, leg.ky, leg.fx, leg.fy, 0.62, 0.38));
+    }
+
+    return d;
+  }
+
+  let deerActive = false;
+  let deerMinC = 0, deerMaxC = 0, deerMinR = 0, deerMaxR = 0;
+  let deerMaskW = 0, deerMaskH = 0;
+  let deerSdfBuf = new Float32Array(0);
+  let deerScaleCur = 0;
+
+  function computeDeerMask(t) {
+    if (t < 10.55) {
+      deerActive = false;
+      return;
+    }
+    const u = clamp((t - 10.55) / 1.4, 0, 1);
+    const sc = easeOutBack(u);
+    if (sc < 0.03) {
+      deerActive = false;
+      return;
+    }
+    deerActive = true;
+    deerScaleCur = sc;
+
+    const startY = baseRow - 0.36 * treeHeight;
+    const endY = baseRow - 0.20 * treeHeight;
+    const deerCy = lerp(startY, endY, easeOutCubic(u));
+    const deerCx = cx;
+
+    const padX = Math.ceil(16 * sc) + 6;
+    const padY = Math.ceil(14 * sc * AR) + 5;
+    deerMinC = Math.max(0, Math.floor(deerCx - padX));
+    deerMaxC = Math.min(totalCols - 1, Math.ceil(deerCx + padX));
+    deerMinR = Math.max(0, Math.floor(deerCy - padY));
+    deerMaxR = Math.min(rows - 1, Math.ceil(deerCy + padY));
+    deerMaskW = deerMaxC - deerMinC + 1;
+    deerMaskH = deerMaxR - deerMinR + 1;
+
+    const needed = deerMaskW * deerMaskH;
+    if (deerSdfBuf.length < needed) deerSdfBuf = new Float32Array(needed);
+
+    const pose = buildDeerPose(t);
+    const invSc = 1 / sc;
+
+    for (let r = deerMinR; r <= deerMaxR; r++) {
+      const ly = ((r - deerCy) / AR) * invSc;
+      const rowOff = (r - deerMinR) * deerMaskW;
+      for (let c = deerMinC; c <= deerMaxC; c++) {
+        const lx = (c - deerCx) * invSc;
+        deerSdfBuf[rowOff + (c - deerMinC)] = evalDeerSDF(lx, ly, pose) * sc;
+      }
+    }
+  }
+
+  function deerProximity(col, row) {
+    if (!deerActive) return 999;
+    const c = Math.round(col);
+    const r = Math.round(row);
+    if (c < deerMinC || c > deerMaxC || r < deerMinR || r > deerMaxR) return 999;
+    return deerSdfBuf[(r - deerMinR) * deerMaskW + (c - deerMinC)];
+  }
+
+  // =========================================================================
+  // 5x7 BLOCK FONT FOR "PLAY" AND "HAPPY CHRISTMAS"
+  // =========================================================================
+  const FONT_PLAY = {
+    A: ['01110','10001','10001','11111','10001','10001','10001'],
+    C: ['01110','10001','10000','10000','10000','10001','01110'],
+    H: ['10001','10001','10001','11111','10001','10001','10001'],
+    I: ['11111','00100','00100','00100','00100','00100','11111'],
+    L: ['10000','10000','10000','10000','10000','10000','11111'],
+    M: ['10001','11011','10101','10101','10001','10001','10001'],
+    P: ['11110','10001','10001','11110','10000','10000','10000'],
+    R: ['11110','10001','10001','11110','10100','10010','10001'],
+    S: ['01111','10000','10000','01110','00001','00001','11110'],
+    T: ['11111','00100','00100','00100','00100','00100','00100'],
+    Y: ['10001','10001','01010','00100','00100','00100','00100']
+  };
+
+  // =========================================================================
+  // WEB AUDIO SYNTHESIZER (NO FILES, LIVE SYNTHESIS)
+  // =========================================================================
+  const PENTA_DEG = [0, 2, 4, 7, 9];
+  function penta(idx) {
+    const oct = Math.floor(idx / 5);
+    const deg = ((idx % 5) + 5) % 5;
+    const semi = oct * 12 + PENTA_DEG[deg];
+    return 523.25 * Math.pow(2, semi / 12);
+  }
+
+  let audioCtx = null;
+  let masterBus = null;
+  let noiseBuffer = null;
+  let activeNodes = [];
+
+  function initAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      audioCtx = new AC();
+
+      masterBus = audioCtx.createGain();
+      masterBus.gain.value = 1.0;
+
+      const dryGain = audioCtx.createGain();
+      dryGain.gain.value = 0.85;
+
+      const irLen = Math.floor(audioCtx.sampleRate * 2.4);
+      const irBuf = audioCtx.createBuffer(2, irLen, audioCtx.sampleRate);
+      const rng = mulberry32(44100);
+      for (let ch = 0; ch < 2; ch++) {
+        const data = irBuf.getChannelData(ch);
+        for (let i = 0; i < irLen; i++) {
+          const decay = Math.pow(1 - i / irLen, 3);
+          data[i] = (rng() * 2 - 1) * decay;
+        }
+      }
+      const convolver = audioCtx.createConvolver();
+      convolver.buffer = irBuf;
+
+      const wetGain = audioCtx.createGain();
+      wetGain.gain.value = 0.32;
+
+      const compressor = audioCtx.createDynamicsCompressor();
+      compressor.threshold.value = -16;
+      compressor.ratio.value = 4;
+
+      const masterGain = audioCtx.createGain();
+      masterGain.gain.value = 1.3;
+
+      masterBus.connect(dryGain);
+      masterBus.connect(convolver);
+      convolver.connect(wetGain);
+      dryGain.connect(compressor);
+      wetGain.connect(compressor);
+      compressor.connect(masterGain);
+      masterGain.connect(audioCtx.destination);
+
+      const nLen = audioCtx.sampleRate * 2;
+      noiseBuffer = audioCtx.createBuffer(1, nLen, audioCtx.sampleRate);
+      const nData = noiseBuffer.getChannelData(0);
+      for (let i = 0; i < nLen; i++) nData[i] = rng() * 2 - 1;
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume();
+    }
+  }
+
+  function stopAllActiveAudio() {
+    if (!audioCtx) return;
+    const now = audioCtx.currentTime;
+    for (let i = 0; i < activeNodes.length; i++) {
+      try {
+        activeNodes[i].stop(now + 0.01);
+      } catch (e) {}
+    }
+    activeNodes = [];
+  }
+
+  function audioReady() {
+    return audioCtx && audioCtx.state === 'running';
+  }
+
+  function connectPan(node, panVal) {
+    if (audioCtx.createStereoPanner && Math.abs(panVal) > 0.01) {
+      const p = audioCtx.createStereoPanner();
+      p.pan.value = clamp(panVal, -1, 1);
+      node.connect(p);
+      p.connect(masterBus);
+    } else {
+      node.connect(masterBus);
+    }
+  }
+
+  function playBell(freq, dur, vol, pan = 0, delay = 0) {
+    if (!audioReady()) return;
+    const t0 = audioCtx.currentTime + delay;
+    const partials = [
+      { mult: 1.0,  lvl: 1.0,  d: dur },
+      { mult: 2.76, lvl: 0.20, d: dur * 0.65 },
+      { mult: 5.40, lvl: 0.07, d: dur * 0.42 }
+    ];
+    for (let i = 0; i < partials.length; i++) {
+      const pt = partials[i];
+      const osc = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq * pt.mult, t0);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(vol * pt.lvl, t0 + 0.004);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + pt.d);
+      osc.connect(g);
+      connectPan(g, pan);
+      osc.start(t0);
+      osc.stop(t0 + pt.d + 0.02);
+    }
+  }
+
+  function playNoise(dur, fStart, fEnd, Q, vol, pan = 0, delay = 0, attack = 0.02) {
+    if (!audioReady()) return;
+    const t0 = audioCtx.currentTime + delay;
+    const src = audioCtx.createBufferSource();
+    src.buffer = noiseBuffer;
+    src.loop = true;
+
+    const filt = audioCtx.createBiquadFilter();
+    filt.type = 'bandpass';
+    filt.Q.setValueAtTime(Q, t0);
+    filt.frequency.setValueAtTime(fStart, t0);
+    if (fEnd !== fStart) {
+      filt.frequency.exponentialRampToValueAtTime(Math.max(40, fEnd), t0 + dur);
+    }
+
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(vol, t0 + Math.min(attack, dur * 0.4));
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+
+    src.connect(filt);
+    filt.connect(g);
+    connectPan(g, pan);
+    src.start(t0);
+    src.stop(t0 + dur + 0.02);
+  }
+
+  function playGlide(fStart, fEnd, dur, vol, type = 'sine', pan = 0, delay = 0) {
+    if (!audioReady()) return;
+    const t0 = audioCtx.currentTime + delay;
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(fStart, t0);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(20, fEnd), t0 + dur);
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(vol, t0 + Math.min(0.015, dur * 0.25));
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(g);
+    connectPan(g, pan);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.02);
+  }
+
+  function playPad(freq, dur, vol, pan = 0, delay = 0) {
+    if (!audioReady()) return;
+    const t0 = audioCtx.currentTime + delay;
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freq, t0);
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(vol, t0 + Math.min(0.65, dur * 0.35));
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(g);
+    connectPan(g, pan);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.03);
+    activeNodes.push(osc);
+  }
+
+  function startLeavesBed() {
+    if (!audioReady()) return;
+    const t0 = audioCtx.currentTime;
+    const dur = 3.6;
+    const beds = [
+      { f: 3200, Q: 1.6, vol: 0.022, pan: -0.25, seed: 11 },
+      { f: 6200, Q: 2.2, vol: 0.014, pan: 0.25,  seed: 29 }
+    ];
+    for (let b = 0; b < beds.length; b++) {
+      const cfg = beds[b];
+      const rng = mulberry32(cfg.seed);
+      const src = audioCtx.createBufferSource();
+      src.buffer = noiseBuffer;
+      src.loop = true;
+
+      const filt = audioCtx.createBiquadFilter();
+      filt.type = 'bandpass';
+      filt.Q.setValueAtTime(cfg.Q, t0);
+      filt.frequency.setValueAtTime(cfg.f, t0);
+
+      const steps = 24;
+      for (let k = 1; k <= steps; k++) {
+        const tk = t0 + (k / steps) * dur;
+        const fJitter = cfg.f * lerp(0.86, 1.14, rng());
+        filt.frequency.linearRampToValueAtTime(fJitter, tk);
+      }
+
+      const g = audioCtx.createGain();
+      g.gain.setValueAtTime(0.0001, t0);
+      const envSteps = 32;
+      for (let k = 1; k < envSteps; k++) {
+        const frac = k / envSteps;
+        const tk = t0 + frac * dur;
+        const swell = Math.sin(frac * Math.PI);
+        const flutter = lerp(0.45, 1.15, rng());
+        g.gain.linearRampToValueAtTime(Math.max(0.0002, cfg.vol * swell * flutter), tk);
+      }
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+
+      src.connect(filt);
+      filt.connect(g);
+      connectPan(g, cfg.pan);
+      src.start(t0);
+      src.stop(t0 + dur + 0.03);
+      activeNodes.push(src);
+    }
+  }
+
+  let prevAudioT = -1;
+  let lastGrowthStep = -1;
+  let lastLeafStep = -1;
+  let audioRng = mulberry32(7777);
+
+  function resetAudioTimeline() {
+    prevAudioT = -0.001;
+    lastGrowthStep = -1;
+    lastLeafStep = -1;
+    audioRng = mulberry32(7777);
+    stopAllActiveAudio();
+  }
+
+  function crossed(cueT, pT, cT) {
+    return pT < cueT && cT >= cueT;
+  }
+
+  function processAudioCues(t) {
+    const pT = prevAudioT;
+    prevAudioT = t;
+    if (!audioReady() || t <= pT) return;
+
+    if (crossed(0.05, pT, t)) {
+      playGlide(2400, 620, 0.34, 0.09, 'sine', 0, 0);
+      playBell(penta(10), 0.75, 0.11, 0, 0);
+    }
+
+    if (crossed(0.39, pT, t)) {
+      playGlide(120, 44, 0.30, 0.24, 'sine', 0, 0);
+      playNoise(1.2, 320, 1750, 1.4, 0.085, 0, 0, 0.08);
+      playBell(penta(-5), 2.1, 0.14, -0.25, 0);
+      playBell(penta(-3), 2.0, 0.12, 0.25, 0.03);
+      playBell(penta(7), 0.85, 0.08, -0.35, 0.13);
+      playBell(penta(9), 0.85, 0.08, 0.0, 0.26);
+      playBell(penta(10), 0.95, 0.085, 0.35, 0.39);
+    }
+
+    for (let k = 0; k < 6; k++) {
+      const kt = 1.05 + k * 0.072;
+      if (crossed(kt, pT, t)) {
+        const fBase = 165 + k * 24;
+        playGlide(fBase * 1.15, fBase * 0.85, 0.055, 0.13, 'triangle', (k - 2.5) * 0.06, 0);
+        playNoise(0.035, 900 + k * 140, 700 + k * 120, 2.5, 0.06, 0, 0, 0.004);
+      }
+    }
+
+    if (crossed(1.20, pT, t)) {
+      playNoise(0.60, 420, 2400, 2.0, 0.065, 0, 0, 0.06);
+      playGlide(330, 990, 0.60, 0.075, 'sine', 0, 0);
+      playBell(penta(5), 1.25, 0.11, 0, 0.58);
+    }
+
+    if (crossed(1.80, pT, t)) {
+      startLeavesBed();
+    }
+    if (t >= 1.80 && t <= 5.45) {
+      const F = Math.min(1, growthFront(t));
+      const gStep = Math.floor(F * 40);
+      if (gStep > lastGrowthStep) {
+        for (let s = lastGrowthStep + 1; s <= gStep; s++) {
+          if (audioRng() < 0.75) {
+            const note = 5 + ((audioRng() * 10) | 0);
+            const pan = lerp(-0.75, 0.75, audioRng());
+            playBell(penta(note), lerp(0.45, 0.9, audioRng()), 0.038, pan, 0);
+          }
+        }
+        lastGrowthStep = gStep;
+      }
+      const lStep = Math.floor(F * 28);
+      if (lStep > lastLeafStep) {
+        const freq = lerp(2600, 3900, audioRng());
+        const pan = lerp(-0.5, 0.5, audioRng());
+        playNoise(0.065, freq, freq * 0.96, 2.4, 0.014, pan, 0, 0.012);
+        lastLeafStep = lStep;
+      }
+    }
+
+    if (crossed(5.27, pT, t)) {
+      const rise = [5, 6, 7, 8, 9];
+      for (let i = 0; i < 5; i++) {
+        playBell(penta(rise[i]), 0.65, 0.075, (i - 2) * 0.18, i * 0.065);
+      }
+      playBell(penta(5), 2.3, 0.12, -0.65, 0.38);
+      playBell(penta(7), 2.3, 0.11, -0.22, 0.40);
+      playBell(penta(9), 2.3, 0.11, 0.22, 0.42);
+      playBell(penta(10), 2.5, 0.12, 0.65, 0.44);
+      playNoise(1.15, 5800, 4400, 2.8, 0.032, 0, 0.38, 0.05);
+    }
+
+    if (crossed(5.95, pT, t)) {
+      playNoise(1.25, 2500, 460, 1.8, 0.065, 0, 0, 0.06);
+    }
+    for (let k = 0; k < 24; k++) {
+      const bt = 5.95 + (k / 24) * 3.0;
+      if (crossed(bt, pT, t)) {
+        const pan = (k & 1) === 0 ? -0.82 : 0.82;
+        const idx = 12 - Math.floor(k * 0.55);
+        playBell(penta(idx), 0.72, 0.065, pan, 0);
+      }
+    }
+
+    if (crossed(8.95, pT, t)) {
+      playPad(penta(-5), 3.1, 0.085, -0.5, 0);
+      playPad(penta(-3), 3.1, 0.075, -0.18, 0.04);
+      playPad(penta(-1), 3.1, 0.075, 0.18, 0.08);
+      playPad(penta(0),  3.2, 0.085, 0.5, 0.12);
+      playBell(penta(5), 2.1, 0.11, 0, 0);
+    }
+
+    const giftNotes = [3, 4, 5, 7, 8];
+    for (let i = 0; i < 5; i++) {
+      const gt = 9.05 + i * 0.26;
+      if (crossed(gt, pT, t)) {
+        const pan = (i - 2) * 0.32;
+        const popBase = 210 + i * 32;
+        playGlide(popBase, popBase * 3.2, 0.075, 0.12, 'sine', pan, 0);
+        playNoise(0.032, 1800, 1400, 2.2, 0.05, pan, 0, 0.004);
+        playBell(penta(giftNotes[i]), 1.1, 0.095, pan, 0.055);
+      }
+    }
+
+    for (let k = 0; k < 7; k++) {
+      const dt = 10.55 + k * 0.082;
+      if (crossed(dt, pT, t)) {
+        playBell(penta(3 + k), 0.95, 0.082, lerp(-0.8, 0.8, k / 6), 0);
+      }
+    }
+    for (let k = 0; k < 8; k++) {
+      const st = 10.95 + k * 0.17;
+      if (crossed(st, pT, t)) {
+        const fade = Math.pow(1 - k / 9.2, 1.35);
+        const pan = (k & 1) === 0 ? -0.35 : 0.35;
+        playNoise(0.065, 6200, 5600, 3.2, 0.042 * fade, pan, 0, 0.006);
+        const jingleFreqs = [3420, 3890, 4310, 4780];
+        for (let j = 0; j < 4; j++) {
+          playBell(jingleFreqs[j] + (k % 3) * 28, 0.15, 0.022 * fade, pan, j * 0.008);
+        }
+      }
+    }
+    // 11.40 Happy Christmas: soft rolled chime chord
+    if (crossed(11.40, pT, t)) {
+      const notes = [5, 7, 9, 12]; // C6, E6, G6, D7 (C major pentatonic)
+      const pans = [-0.55, -0.18, 0.18, 0.55];
+      for (let i = 0; i < notes.length; i++) {
+        playBell(penta(notes[i]), 2.8, 0.055, pans[i], i * 0.065);
+      }
+      playNoise(0.95, 5200, 4200, 3.0, 0.016, 0, 0.08, 0.08);
+    }
+  }
+
+  // =========================================================================
+  // RENDERERS FOR EACH ELEMENT
+  // =========================================================================
+
+  function drawSnow(snowT) {
+    for (let i = 0; i < SNOW_COUNT; i++) {
+      const yNorm = ((snowY0[i] + snowT * snowSpd[i]) % 1 + 1) % 1;
+      const r = yNorm * rows;
+      const c = snowX[i] * totalCols + Math.sin(snowT * snowSwayF[i] + snowPhase[i]) * snowSwayA[i];
+      put(((c % totalCols) + totalCols) % totalCols, r, 43, snowCol[i], -10000);
+    }
+  }
+
+  function drawStartScreen(snowT) {
+    drawSnow(snowT);
+
+    const word = 'PLAY';
+    const scaleX = 2;
+    const scaleY = 1;
+    const letterW = 5 * scaleX;
+    const gap = 2 * scaleX;
+    const totalW = word.length * letterW + (word.length - 1) * gap;
+    const startCol = Math.round(cx - totalW * 0.5);
+    const startRow = Math.round(rows * 0.5 - (7 * scaleY) * 0.5);
+    const bucket = Math.floor(snowT * 9);
+
+    for (let li = 0; li < word.length; li++) {
+      const bitmap = FONT_PLAY[word[li]];
+      const ox = startCol + li * (letterW + gap);
+      for (let by = 0; by < 7; by++) {
+        const line = bitmap[by];
+        for (let bx = 0; bx < 5; bx++) {
+          if (line[bx] !== '1') continue;
+          for (let sy = 0; sy < scaleY; sy++) {
+            for (let sx = 0; sx < scaleX; sx++) {
+              const cc = ox + bx * scaleX + sx;
+              const rr = startRow + by * scaleY + sy;
+              const h = hash2i(cc, rr, bucket);
+              const pulse = 0.5 + 0.5 * Math.sin(snowT * 2.6 + cc * 0.14 + rr * 0.25);
+              const code = h > 0.78 ? 42 : (pulse > 0.55 ? 64 : 35);
+              const light = Math.round(lerp(72, 95, pulse * 0.65 + h * 0.35));
+              put(cc, rr, code, `hsl(44,58%,${light}%)`, 10);
+            }
+          }
+        }
+      }
+    }
+
+    sprinkleHalo(cx, rows * 0.5, totalW * 0.65, 44, 52, 82, 0.55, bucket);
+  }
+
+  function drawFallingLight(t, haloBucket) {
+    if (t < 0.05 || t > 0.41) return;
+    const u = clamp((t - 0.05) / 0.34, 0, 1);
+    const headY = lerp(-2, floorRow, u * u);
+
+    for (let i = 1; i <= 22; i++) {
+      const ty = headY - i;
+      if (ty < 0) continue;
+      const frac = 1 - i / 23;
+      const code = i <= 4 ? 35 : 124;
+      const l = Math.round(lerp(42, 94, frac * frac));
+      const a = clamp(frac * 0.95, 0.08, 0.95);
+      put(cx, ty, code, `hsla(46,55%,${l}%,${a.toFixed(2)})`, 495);
+    }
+
+    put(cx, headY, 64, 'hsl(46,40%,98%)', 500);
+    sprinkleHalo(cx, headY, 5.5, 46, 55, 88, 0.85, haloBucket);
+  }
+
+  function drawStageDisc(t, rot) {
+    if (t < 0.39) return;
+    const uSpread = clamp((t - 0.39) / 1.0, 0, 1);
+    const spread = easeOutCubic(uSpread);
+    const discRy = DISC_RX * DISC_RY_FACTOR;
+
+    const landFlash = t >= 8.95 ? Math.exp(-(t - 8.95) * 4.5) : 0;
+    const sweepAng = t * 0.65;
+    const pulseDist = ((t - 1.4) * 0.32) % 1.35;
+
+    const rMin = Math.max(0, Math.floor(floorRow - discRy - 1));
+    const rMax = Math.min(rows - 1, Math.ceil(floorRow + discRy + 1));
+    const cMin = Math.max(0, Math.floor(cx - DISC_RX - 1));
+    const cMax = Math.min(totalCols - 1, Math.ceil(cx + DISC_RX + 1));
+
+    for (let r = rMin; r <= rMax; r++) {
+      const dy = (r - floorRow) / discRy;
+      const dy2 = dy * dy;
+      if (dy2 > 1.0) continue;
+      const zFloor = -500 + dy * 10;
+
+      for (let c = cMin; c <= cMax; c++) {
+        const dx = (c - cx) / DISC_RX;
+        const dist2 = dx * dx + dy2;
+        if (dist2 > 1.0) continue;
+        const dist = Math.sqrt(dist2);
+        if (dist > spread) continue;
+
+        const ang = Math.atan2(dx, dy) - rot;
+        const isEdge = uSpread < 0.995 && (spread - dist) < 0.055;
+
+        let isPattern = false;
+        let patCode = 61;
+        if (Math.abs(dist - 0.965) < 0.024 || Math.abs(dist - 0.895) < 0.018) {
+          isPattern = true;
+          patCode = 35;
+        } else if (dist >= 0.56 && dist <= 0.87) {
+          const petalR = 0.58 + 0.27 * Math.abs(Math.sin(ang * 8));
+          if (Math.abs(dist - petalR) < 0.032) {
+            isPattern = true;
+            patCode = 35;
+          }
+        } else if (Math.abs(dist - 0.545) < 0.024) {
+          isPattern = true;
+          patCode = 61;
+        } else if (dist >= 0.20 && dist <= 0.53) {
+          const spokeD = Math.abs(Math.sin(ang * 4)) * dist;
+          if (spokeD < 0.024) {
+            isPattern = true;
+            patCode = 43;
+          } else {
+            const subAng = (((ang * 4 / Math.PI) % 1) + 1) % 1;
+            const dFromSpoke = Math.min(subAng, 1 - subAng);
+            if (Math.abs(dist - (0.34 + dFromSpoke * 0.42)) < 0.022 && dFromSpoke < 0.24) {
+              isPattern = true;
+              patCode = 43;
+            }
+          }
+        } else if (Math.abs(dist - 0.195) < 0.024) {
+          isPattern = true;
+          patCode = 61;
+        }
+
+        const cellHash = ((c * 73 + r * 151) & 1023) / 1024;
+        if (!isEdge && !isPattern && cellHash > 0.70) continue;
+
+        let extraL = landFlash * 28;
+        if (t > 1.4) {
+          const angDiff = Math.cos(Math.atan2(dx, dy) - sweepAng);
+          if (angDiff > 0.7) extraL += (angDiff - 0.7) * 26;
+          if (pulseDist < 1.05 && Math.abs(dist - pulseDist) < 0.06) {
+            extraL += (1 - Math.abs(dist - pulseDist) / 0.06) * 14;
+          }
+        }
+
+        if (isEdge) {
+          put(c, r, 35, 'hsl(46,42%,92%)', zFloor + 1);
+        } else if (isPattern) {
+          const l = clamp(Math.round(58 + (1 - dist * 0.25) * 10 + extraL), 54, 92);
+          const s = Math.round(lerp(28, 34, 1 - dist * 0.5));
+          put(c, r, patCode, `hsl(46,${s}%,${l}%)`, zFloor);
+        } else {
+          const l = clamp(Math.round(30 + (1 - dist) * 11 + extraL * 0.7), 26, 78);
+          put(c, r, 45, `hsl(46,20%,${l}%)`, zFloor);
+        }
+      }
+    }
+
+    if (t < 1.42) {
+      const uImp = t - 0.39;
+      for (let ri = 0; ri < 3; ri++) {
+        const ru = (uImp - ri * 0.085) / 0.78;
+        if (ru < 0 || ru > 1) continue;
+        const rRad = easeOutCubic(ru) * 1.02;
+        const steps = 140;
+        const l = Math.round(lerp(94, 52, ru));
+        const colStr = `hsl(46,48%,${l}%)`;
+        for (let k = 0; k < steps; k++) {
+          const a = (k / steps) * Math.PI * 2;
+          const x = cx + Math.sin(a) * rRad * DISC_RX;
+          const y = floorRow + Math.cos(a) * rRad * discRy;
+          put(x, y, 35, colStr, -480);
+          put(x, y - 0.6, 35, colStr, -480);
+        }
+      }
+
+      const grav = 68;
+      for (let i = 0; i < IMPACT_SPARKS; i++) {
+        if (uImp > impLife[i]) continue;
+        const frac = uImp / impLife[i];
+        const sx = cx + impVx[i] * uImp;
+        const sz = impVz[i] * uImp;
+        const syOff = impVy[i] * uImp - 0.5 * grav * uImp * uImp;
+        const sy = floorRow + sz * DISC_RY_FACTOR - Math.max(0, syOff) * AR;
+        const code = frac < 0.35 ? 42 : (frac < 0.72 ? 43 : 46);
+        const l = Math.round(lerp(95, 58, frac));
+        put(sx, sy, code, `hsl(${Math.round(impHue[i])},65%,${l}%)`, sz * 0.4 + 20);
+      }
+    }
+
+    if (t > 1.4) {
+      for (let i = 0; i < RIM_MOTES; i++) {
+        const u = ((t * rmSpd[i] + rmPhase[i]) % 1 + 1) % 1;
+        const a = rmAng[i] + rot;
+        const mx = cx + Math.sin(a) * DISC_RX * 0.92;
+        const my = floorRow + Math.cos(a) * discRy * 0.92 - u * 16 * AR;
+        const code = u < 0.45 ? 43 : 46;
+        const alpha = Math.sin(u * Math.PI) * 0.75;
+        put(mx, my, code, `hsla(46,55%,78%,${alpha.toFixed(2)})`, Math.cos(a) * 15 - 20);
+      }
+    }
+  }
+
+  function drawTrunk(t) {
+    if (t < 1.05) return;
+    const u = clamp((t - 1.05) / 0.45, 0, 1);
+    const trunkEndRow = baseRow - 0.06 * treeHeight;
+    const curTop = lerp(floorRow, trunkEndRow, u);
+    const rStart = Math.floor(curTop);
+    const rEnd = Math.ceil(floorRow);
+    const totalH = Math.max(1, floorRow - trunkEndRow);
+    const glyphs = [56, 37, 35, 64];
+
+    for (let r = rStart; r <= rEnd; r++) {
+      const fracFromTop = clamp((r - trunkEndRow) / totalH, 0, 1);
+      const halfW = 3.4 + 1.8 * Math.pow(fracFromTop, 2.2);
+      const isTopGlow = u < 0.99 && (r - rStart) < 2;
+      const cMin = Math.floor(cx - halfW);
+      const cMax = Math.ceil(cx + halfW);
+      for (let c = cMin; c <= cMax; c++) {
+        const nx = (c - cx) / halfW;
+        if (Math.abs(nx) > 1.0) continue;
+        const nz = Math.sqrt(Math.max(0, 1 - nx * nx));
+        const cylLight = clamp(0.62 * nz - 0.48 * nx + 0.12, 0, 1);
+        const l = Math.round(lerp(2, 15, cylLight) + (isTopGlow ? 8 : 0));
+        const gIdx = clamp((cylLight * glyphs.length) | 0, 0, glyphs.length - 1);
+        put(c, r, glyphs[gIdx], `hsl(20,46%,${l}%)`, nz * halfW);
+      }
+    }
+  }
+
+  function drawTreeAndBaubles(t, rot) {
+    if (t < 1.8) return;
+    const F = growthFront(t);
+    if (F <= 0) return;
+
+    const sinRot = Math.sin(rot);
+    const cosRot = Math.cos(rot);
+    const bodyGlyphs = [56, 38, 37, 35, 64];
+    const sparkleBucket = Math.floor(t * 7);
+
+    for (let i = 0; i < BODY_COUNT; i++) {
+      const f = ptF[i];
+      if (F < f) continue;
+
+      const ext = easeOutCubic(clamp((F - f) / 0.11, 0, 1));
+      const r = ptR[i] * ext;
+
+      const sinPhi = ptSinA[i] * cosRot + ptCosA[i] * sinRot;
+      const cosPhi = ptCosA[i] * cosRot - ptSinA[i] * sinRot;
+
+      const x = cx + r * sinPhi;
+      const z = r * cosPhi;
+      const y = baseRow - f * treeHeight + ptDroop[i] * ext + z * TILT;
+
+      const c = Math.round(x);
+      const row = Math.round(y);
+      if (c < 0 || c >= totalCols || row < 0 || row >= rows) continue;
+      const idx = row * totalCols + c;
+      if (z < depthBuf[idx]) continue;
+
+      const lightDot = -0.80 * sinPhi + 0.38 * cosPhi;
+      const dirLight = smoothstep(-0.68, 0.72, lightDot);
+
+      const age = t - ptAppearT[i];
+      const fresh = (F - f) < 0.045 && age < 0.25;
+      const frostFade = clamp((age - 0.85) / 0.85, 0, 1);
+
+      let bright = ptBaseShade[i] * lerp(0.16, 1.0, dirLight);
+      let deerDim = 1.0;
+      if (deerActive) {
+        const dd = deerProximity(c, row);
+        if (dd < 5.0) {
+          deerDim = lerp(0.24, 1.0, smoothstep(2.6, 5.0, dd));
+        }
+      }
+      bright *= deerDim;
+
+      if (!fresh && deerDim > 0.7 && bright > 0.35 && hash2i(i, 19, sparkleBucket) > 0.99945) {
+        depthBuf[idx] = z;
+        charBuf[idx] = 42;
+        colorBuf[idx] = 'hsl(46,20%,97%)';
+        continue;
+      }
+
+      let code;
+      if (fresh) {
+        code = 35;
+      } else {
+        const bIdx = clamp(Math.floor((bright + ptJitter[i] * 0.5) * 5), 0, 4);
+        code = bodyGlyphs[bIdx];
+      }
+
+      const frostAmt = ptFrost[i] * frostFade * smoothstep(0.05, 0.55, lightDot);
+      let colStr;
+      if (ptRimTip[i] === 1 && t > TIER_LIT_TIME[ptTier[i]] + 0.35 && deerDim > 0.65) {
+        const lh = ptLightHue[i];
+        const lSat = (lh >= 34 && lh <= 64) ? 62 : 76;
+        const lLit = Math.round(clamp(lerp(24, 58, bright), 14, 62));
+        colStr = `hsl(${Math.round(lh)},${lSat}%,${lLit}%)`;
+      } else if (frostAmt > 0.42) {
+        const fl = Math.round(lerp(56, 97, clamp(frostAmt * 0.85 + bright * 0.3, 0, 1)) * deerDim);
+        colStr = `hsl(46,4%,${Math.max(6, fl)}%)`;
+      } else {
+        const h = Math.round(lerp(ptHue[i], 46, frostAmt * 0.6));
+        const sat = Math.round(lerp(72, 50, bright) * (1 - frostAmt * 0.85));
+        const lit = Math.round(lerp(4, 70, clamp(bright + frostAmt * 0.32, 0, 1)));
+        colStr = `hsl(${h},${sat}%,${lit}%)`;
+      }
+
+      depthBuf[idx] = z;
+      charBuf[idx] = code;
+      colorBuf[idx] = colStr;
+    }
+
+    for (let i = 0; i < baubles.length; i++) {
+      const b = baubles[i];
+      if (t < b.appearT) continue;
+      const dropU = clamp((t - b.appearT) / 0.42, 0, 1);
+      const dropSc = easeOutBack(dropU);
+
+      const sinPhi = b.sinA * cosRot + b.cosA * sinRot;
+      const cosPhi = b.cosA * cosRot - b.sinA * sinRot;
+      const bx = cx + b.r * sinPhi;
+      const bz = b.r * cosPhi + 1.8;
+      const by = baseRow - b.f * treeHeight + b.droop * dropSc + (b.r * cosPhi) * TILT;
+
+      let deerDim = 1.0;
+      if (deerActive) {
+        const dd = deerProximity(bx, by);
+        if (dd < 5.0) deerDim = lerp(0.25, 1.0, smoothstep(2.5, 5.0, dd));
+      }
+
+      const dir = smoothstep(-0.7, 0.7, -0.8 * sinPhi + 0.4 * cosPhi);
+      const baseL = Math.round(lerp(24, 54, dir) * deerDim);
+      const midL = Math.round(lerp(32, 62, dir) * deerDim);
+      const colDark = `hsl(354,80%,${baseL}%)`;
+      const colMid = `hsl(354,80%,${midL}%)`;
+      const colHi = `hsl(354,25%,${Math.round(95 * deerDim)}%)`;
+
+      const c0 = Math.round(bx);
+      const r0 = Math.round(by);
+      put(c0 - 1, r0,     42, colHi,   bz);
+      put(c0,     r0,     64, colMid,  bz);
+      put(c0 + 1, r0,     64, colDark, bz);
+      put(c0 - 1, r0 + 1, 64, colMid,  bz);
+      put(c0,     r0 + 1, 79, colMid,  bz);
+      put(c0 + 1, r0 + 1, 64, colDark, bz);
+    }
+  }
+
+  function drawGrowthRing(t, haloBucket) {
+    if (t < 1.2 || t > 5.52) return;
+
+    const F = growthFront(t);
+    let fRing = 0.0;
+    let sweepLimit = Math.PI * 2;
+    let shrink = 1.0;
+
+    if (t < 1.8) {
+      const u = clamp((t - 1.2) / 0.6, 0, 1);
+      sweepLimit = u * Math.PI * 2;
+      fRing = 0.0;
+    } else {
+      fRing = Math.min(1.0, F);
+      if (F >= 0.96) {
+        const closeU = clamp((t - 5.27) / 0.21, 0, 1);
+        shrink = 1 - easeOutCubic(closeU);
+      }
+    }
+    if (shrink <= 0.01) return;
+
+    const baseRad = (treeOuterRadiusAt(fRing) * 1.14 + 2.0) * shrink * (1 + 0.03 * Math.sin(t * 7.5));
+    const counterRot = -t * 1.8;
+    const steps = 128;
+
+    for (let ringIdx = 0; ringIdx < 4; ringIdx++) {
+      const rad = baseRad + ringIdx * 1.65 * shrink;
+      const alpha = ringIdx === 0 ? 1.0 : lerp(0.85, 0.34, ringIdx / 3);
+      for (let s = 0; s < steps; s++) {
+        const sweepAng = (s / steps) * Math.PI * 2;
+        if (sweepAng > sweepLimit) continue;
+        const phi = Math.PI + sweepAng + (t >= 1.8 ? counterRot : 0);
+        const x = cx + rad * Math.sin(phi);
+        const z = rad * Math.cos(phi);
+        const y = baseRow - fRing * treeHeight + z * TILT;
+
+        if (ringIdx === 0) {
+          put(x, y,     35, 'hsl(46,20%,96%)', z + 4);
+          put(x, y - 1, 35, 'hsla(46,20%,92%,0.65)', z + 3.8);
+          put(x, y - 2, 35, 'hsla(46,20%,88%,0.30)', z + 3.6);
+        } else {
+          const hue = sampleRainbowHue(s / steps + t * 0.45 + ringIdx * 0.12);
+          const sat = (hue >= 34 && hue <= 64) ? 68 : 88;
+          const lit = Math.round(lerp(76, 56, ringIdx / 3));
+          put(x, y, 35, `hsla(${Math.round(hue)},${sat}%,${lit}%,${alpha.toFixed(2)})`, z + 4 - ringIdx * 0.5);
+        }
+      }
+    }
+
+    if (t < 1.82) {
+      const phi = Math.PI + sweepLimit;
+      const dx = cx + baseRad * Math.sin(phi);
+      const dz = baseRad * Math.cos(phi);
+      const dy = baseRow + dz * TILT;
+      put(dx, dy, 64, 'hsl(46,25%,99%)', dz + 12);
+      sprinkleHalo(dx, dy, 4.5, 46, 40, 92, 0.85, haloBucket);
+    }
+
+    if (t >= 1.8 && shrink > 0.2) {
+      for (let rp = 0; rp < 2; rp++) {
+        const ru = ((t * 1.15 + rp * 0.5) % 1);
+        const rRad = baseRad + ru * 11 * shrink;
+        const code = ru < 0.5 ? 58 : 46;
+        const alpha = (1 - ru) * 0.55;
+        for (let k = 0; k < 48; k++) {
+          const phi = (k / 48) * Math.PI * 2 + counterRot * 0.5;
+          const x = cx + rRad * Math.sin(phi);
+          const z = rRad * Math.cos(phi);
+          const y = baseRow - fRing * treeHeight + z * TILT;
+          put(x, y, code, `hsla(46,45%,88%,${alpha.toFixed(2)})`, z - 1);
+        }
+      }
+
+      for (let i = 0; i < RING_SPARKS; i++) {
+        const u = (t * 1.1 + rsPhase[i]) % 1;
+        const phi = rsAng[i] + counterRot * 0.4;
+        const rad = baseRad + rsOutSpd[i] * u * shrink;
+        const x = cx + rad * Math.sin(phi);
+        const z = rad * Math.cos(phi);
+        const y = baseRow - fRing * treeHeight + z * TILT + rsFall[i] * u * u * AR;
+        const code = u < 0.35 ? 42 : (u < 0.72 ? 43 : 46);
+        const alpha = (1 - u) * 0.9;
+        put(x, y, code, `hsla(${Math.round(rsHue[i])},72%,82%,${alpha.toFixed(2)})`, z + 6);
+      }
+
+      for (let k = 0; k < 14; k++) {
+        const u = (t * 0.85 + k * 0.071) % 1;
+        const fy = clamp(fRing - 0.14 + u * 0.22, 0, 1);
+        const a = k * 2.1 + t * 2.0;
+        const rr = (2.5 + (k % 4) * 1.8) * shrink;
+        const x = cx + rr * Math.sin(a);
+        const y = baseRow - fy * treeHeight;
+        put(x, y, u < 0.5 ? 42 : 43, `hsla(46,50%,90%,${(Math.sin(u * Math.PI) * 0.75).toFixed(2)})`, 80);
+      }
+    }
+  }
+
+  function drawStar(t, haloBucket) {
+    if (t < 5.27) return;
+    const zStar = 200;
+
+    const breathe = 1 + 0.08 * Math.sin(t * 2.4);
+    const glintCycle = (t - 6.17) > 0 ? ((t - 6.17) % 3.6) : 99;
+    const glint = glintCycle < 0.55 ? Math.sin((glintCycle / 0.55) * Math.PI) : 0;
+
+    if (t < 5.65) {
+      const u = clamp((t - 5.27) / 0.38, 0, 1);
+      const l = Math.round(lerp(72, 92, u));
+      put(cx - 1, starRow, 35, `hsl(44,66%,${l - 8}%)`, zStar);
+      put(cx,     starRow, 64, `hsl(44,50%,${l + 6}%)`, zStar + 1);
+      put(cx + 1, starRow, 35, `hsl(44,66%,${l - 8}%)`, zStar);
+      sprinkleHalo(cx, starRow, 4 + u * 5, 44, 60, 82, 0.75, haloBucket);
+      return;
+    }
+
+    const open = easeOutCubic(clamp((t - 5.65) / 0.52, 0, 1));
+    const scale = open * (breathe + glint * 0.22);
+
+    const cardLen = Math.round(13 * scale);
+    const diagLen = Math.round(6.5 * scale);
+
+    for (let i = 1; i <= cardLen; i++) {
+      const frac = i / Math.max(1, cardLen);
+      const l = Math.round(lerp(80, 66, frac) + glint * 12);
+      const col = `hsl(44,66%,${Math.min(94, l)}%)`;
+      const endCh = i === cardLen ? 46 : (i >= cardLen - 1 ? 58 : 0);
+
+      const hCh = endCh || 45;
+      put(cx + i, starRow, hCh, col, zStar - 1);
+      put(cx - i, starRow, hCh, col, zStar - 1);
+
+      const vy = i * AR;
+      const vCh = endCh || 124;
+      put(cx, starRow - vy, vCh, col, zStar - 1);
+      put(cx, starRow + vy, vCh, col, zStar - 1);
+    }
+
+    for (let i = 1; i <= diagLen; i++) {
+      const frac = i / Math.max(1, diagLen);
+      const l = Math.round(lerp(78, 64, frac) + glint * 10);
+      const col = `hsl(44,66%,${Math.min(92, l)}%)`;
+      const dx = i * 0.85;
+      const dy = i * 0.85 * AR;
+      const isEnd = i === diagLen;
+      put(cx + dx, starRow - dy, isEnd ? 46 : 47, col, zStar - 2);
+      put(cx - dx, starRow + dy, isEnd ? 46 : 47, col, zStar - 2);
+      put(cx - dx, starRow - dy, isEnd ? 46 : 92, col, zStar - 2);
+      put(cx + dx, starRow + dy, isEnd ? 46 : 92, col, zStar - 2);
+    }
+
+    const slowRot = t * 0.25;
+    for (let k = 0; k < 8; k++) {
+      const ang = slowRot + (k + 0.5) * (Math.PI / 4);
+      for (let d = 3; d <= 6; d += 1.5) {
+        const dd = d * open;
+        put(cx + Math.cos(ang) * dd, starRow + Math.sin(ang) * dd * AR, 46, 'hsl(44,58%,72%)', zStar - 3);
+      }
+    }
+
+    for (let k = 0; k < 16; k++) {
+      const ang = t * 0.42 + (k / 16) * Math.PI * 2;
+      const rad = 11 * open * (1 + 0.06 * Math.sin(t * 2 + k));
+      const px = cx + Math.cos(ang) * rad;
+      const py = starRow + Math.sin(ang) * rad * AR;
+      const hue = sampleRainbowHue(k / 16 + t * 0.08);
+      const ch = (k & 1) === 0 ? 43 : 42;
+      put(px, py, ch, `hsl(${Math.round(hue)},68%,82%)`, zStar - 4);
+    }
+
+    const coreC = `hsl(44,66%,${Math.min(92, Math.round(78 + glint * 14))}%)`;
+    const coreHi = `hsl(44,45%,${Math.min(98, Math.round(88 + glint * 10))}%)`;
+    for (let dx = -1; dx <= 1; dx++) {
+      put(cx + dx, starRow - 1, 35, coreC, zStar + 1);
+      put(cx + dx, starRow + 1, 35, coreC, zStar + 1);
+    }
+    put(cx - 3, starRow, 35, coreC, zStar + 1);
+    put(cx - 2, starRow, 35, coreC, zStar + 1);
+    put(cx - 1, starRow, 64, coreHi, zStar + 2);
+    put(cx,     starRow, 64, coreHi, zStar + 2);
+    put(cx + 1, starRow, 64, coreHi, zStar + 2);
+    put(cx + 2, starRow, 35, coreC, zStar + 1);
+    put(cx + 3, starRow, 35, coreC, zStar + 1);
+
+    sprinkleHalo(cx, starRow, 11 * open + glint * 4, 44, 58, 82, 0.85 + glint * 0.35, haloBucket);
+  }
+
+  function drawLightsAndComets(t, rot, haloBucket) {
+    if (t < 5.95) return;
+
+    const sinRot = Math.sin(rot);
+    const cosRot = Math.cos(rot);
+
+    for (let i = 0; i < LIGHT_COUNT; i++) {
+      const hitT = ltHitT[i];
+      if (t < hitT) continue;
+
+      const sinPhi = ltSinA[i] * cosRot + ltCosA[i] * sinRot;
+      const cosPhi = ltCosA[i] * cosRot - ltSinA[i] * sinRot;
+      const r = ltR[i];
+      const x = cx + r * sinPhi;
+      const z = r * cosPhi + 1.1;
+      const y = baseRow - ltF[i] * treeHeight + ltDroop[i] + (r * cosPhi) * TILT;
+
+      const c = Math.round(x);
+      const row = Math.round(y);
+      if (c < 0 || c >= totalCols || row < 0 || row >= rows) continue;
+      if (deerActive && deerProximity(c, row) < 5.0) continue;
+
+      const idx = row * totalCols + c;
+      if (z < depthBuf[idx]) continue;
+
+      const flash = Math.exp(-(t - hitT) * 7.5);
+      const twinkle = 0.5 + 0.5 * Math.sin(t * 4.2 + ltPhase[i]);
+      const gIdx = (ltGlyphIdx[i] + ((twinkle > 0.82) ? 1 : 0)) & 3;
+      depthBuf[idx] = z;
+      charBuf[idx] = flash > 0.35 ? 64 : LIGHT_GLYPHS[gIdx];
+      colorBuf[idx] = lightHsl(ltHue[i], flash, twinkle, ltIsGold[i] === 1);
+    }
+
+    if (t <= 9.35) {
+      const uHead = (t - 5.95) / 3.0;
+      const tailSamples = 110;
+
+      for (let ci = 0; ci < 2; ci++) {
+        const angOff = ci * Math.PI;
+
+        for (let s = 1; s <= tailSamples; s++) {
+          const frac = s / tailSamples;
+          const uS = uHead - frac * 0.20;
+          if (uS < 0 || uS > 0.995) continue;
+
+          const fS = clamp(1 - uS, 0, 1);
+          const radS = (treeOuterRadiusAt(fS) * 1.1 + 1.2);
+          const phiS = angOff + uS * 8 * Math.PI + rot;
+
+          const loose = Math.max(0, (frac - 0.40) / 0.60);
+          const jitterX = loose > 0 ? Math.sin(s * 1.9 + ci * 3 + t * 5) * loose * 2.4 : 0;
+          const driftY = loose * loose * 4.8 * AR;
+
+          const tx = cx + radS * Math.sin(phiS) + jitterX;
+          const tz = radS * Math.cos(phiS) + 2.5;
+          const ty = baseRow - fS * treeHeight + (radS * Math.cos(phiS)) * TILT + driftY;
+
+          const code = frac < 0.25 ? 35 : (frac < 0.52 ? 42 : (frac < 0.78 ? 43 : 46));
+          const hue = sampleRainbowHue(frac * 1.1 - t * 0.65 + ci * 0.5);
+          const fadeOut = (1 - frac) * clamp((0.995 - uS) / 0.08, 0, 1);
+          const sat = (hue >= 34 && hue <= 64) ? 68 : 92;
+          const lit = Math.round(lerp(52, 82, 1 - frac));
+          const col = `hsla(${Math.round(hue)},${sat}%,${lit}%,${clamp(fadeOut, 0, 1).toFixed(2)})`;
+
+          put(tx, ty, code, col, tz);
+          if (frac < 0.32) {
+            put(tx + 1, ty, code, col, tz - 0.1);
+          }
+        }
+
+        if (uHead >= 0 && uHead <= 1.0) {
+          const fH = 1 - uHead;
+          const radH = treeOuterRadiusAt(fH) * 1.1 + 1.2;
+          const phiH = angOff + uHead * 8 * Math.PI + rot;
+          const hx = cx + radH * Math.sin(phiH);
+          const hz = radH * Math.cos(phiH) + 5.0;
+          const hy = baseRow - fH * treeHeight + (radH * Math.cos(phiH)) * TILT;
+
+          const headHue = sampleRainbowHue(-t * 0.65 + ci * 0.5);
+          const headCol = `hsl(${Math.round(headHue)},92%,72%)`;
+          put(hx, hy, 64, 'hsl(46,20%,99%)', hz + 1);
+          put(hx - 1, hy, 64, headCol, hz);
+          put(hx + 1, hy, 64, headCol, hz);
+          put(hx, hy - 1, 64, headCol, hz);
+          put(hx, hy + 1, 64, headCol, hz);
+
+          const rLen = 2 + ((Math.floor(t * 14 + ci) & 1));
+          for (let k = 2; k <= rLen + 1; k++) {
+            put(hx - k, hy, 45, headCol, hz - 0.5);
+            put(hx + k, hy, 45, headCol, hz - 0.5);
+            put(hx, hy - k * AR, 124, headCol, hz - 0.5);
+            put(hx, hy + k * AR, 124, headCol, hz - 0.5);
+          }
+          sprinkleHalo(hx, hy, 5.2, headHue, 75, 82, 0.8, haloBucket);
+        }
+      }
+    }
+  }
+
+  function drawGifts(t, rot) {
+    if (t < 9.0) return;
+    const bodyGlyphs = [56, 38, 37, 35, 64];
+
+    for (let gi = 0; gi < gifts.length; gi++) {
+      const g = gifts[gi];
+      if (t < g.startT) continue;
+      const u = clamp((t - g.startT) / 0.42, 0, 1);
+      const sc = easeOutBack(u);
+      if (sc <= 0.01) continue;
+
+      const def = g.def;
+      const orbitAng = def.ang + rot;
+      const dist = def.dist * MAX_R;
+      const gx = cx + dist * Math.sin(orbitAng);
+      const gz = dist * Math.cos(orbitAng);
+      const gyBase = floorRow + gz * DISC_RY_FACTOR;
+
+      const boxYaw = g.yaw + rot;
+      const sinY = Math.sin(boxYaw);
+      const cosY = Math.cos(boxYaw);
+
+      const lx = g.lx, ly = g.ly, lz = g.lz;
+      const nx = g.nx, ny = g.ny, nz = g.nz;
+      const kind = g.kind, jit = g.jit;
+
+      for (let i = 0; i < PTS_PER_GIFT; i++) {
+        const px = lx[i] * sc;
+        const py = ly[i] * sc;
+        const pz = lz[i] * sc;
+
+        const rx = px * cosY + pz * sinY;
+        const rz = -px * sinY + pz * cosY;
+
+        const sx = gx + rx;
+        const sz = gz + rz;
+        const sy = gyBase - py * AR + rz * DISC_RY_FACTOR;
+
+        const c = Math.round(sx);
+        const r = Math.round(sy);
+        if (c < 0 || c >= totalCols || r < 0 || r >= rows) continue;
+        const idx = r * totalCols + c;
+        if (sz < depthBuf[idx]) continue;
+
+        const rnx = nx[i] * cosY + nz[i] * sinY;
+        const rnz = -nx[i] * sinY + nz[i] * cosY;
+        const rny = ny[i];
+        const lit = clamp(rny * 0.85 - rnx * 0.65 + rnz * 0.35 + 0.22, 0.06, 1.0);
+
+        const k = kind[i];
+        let code, h, s, l;
+        if (k === 0) {
+          const bIdx = clamp(Math.floor((lit + jit[i]) * 5), 0, 4);
+          code = bodyGlyphs[bIdx];
+          h = def.boxH;
+          s = def.boxS;
+          l = Math.round(lerp(8, 60, lit));
+        } else {
+          code = k === 1 ? 124 : (k === 2 ? (lit > 0.6 ? 35 : 61) : 64);
+          h = def.ribH;
+          s = def.ribS;
+          l = Math.round(lerp(20, 74, lit));
+        }
+
+        depthBuf[idx] = sz;
+        charBuf[idx] = code;
+        colorBuf[idx] = `hsl(${h},${s}%,${l}%)`;
+      }
+    }
+  }
+
+  function drawReindeer(t) {
+    if (!deerActive) return;
+    const innerGlyphs = [43, 42, 120, 58];
+    const bucket = Math.floor(t * 8);
+
+    for (let r = deerMinR; r <= deerMaxR; r++) {
+      const rowOff = (r - deerMinR) * deerMaskW;
+      for (let c = deerMinC; c <= deerMaxC; c++) {
+        const d = deerSdfBuf[rowOff + (c - deerMinC)];
+        if (d > 0) continue;
+
+        const h = hash2i(c, r, bucket);
+        if (d > -1.2 * Math.max(0.5, deerScaleCur)) {
+          const code = d > -0.45 ? 64 : (h > 0.45 ? 35 : 56);
+          put(c, r, code, 'hsl(210,16%,97%)', 150);
+        } else {
+          if (h < 0.36) {
+            const gIdx = Math.floor(h * 11) & 3;
+            const lit = Math.round(lerp(76, 94, h / 0.36));
+            put(c, r, innerGlyphs[gIdx], `hsl(210,42%,${lit}%)`, 149);
+          }
+        }
+      }
+    }
+  }
+
+  function drawDust(t, rot) {
+    const F = growthFront(t);
+    if (F < 0.30) return;
+    const fade = clamp((F - 0.30) / 0.25, 0, 1);
+
+    for (let i = 0; i < DUST_COUNT; i++) {
+      const f = (dustF0[i] + t * dustSpd[i]) % 1.05;
+      if (f > Math.min(1.04, F)) continue;
+      const phi = dustAng0[i] + t * 0.45 + f * 2.5 + rot * 0.5;
+      const r = (treeOuterRadiusAt(Math.min(1, f)) + 4.5) * dustRadOff[i];
+      const x = cx + r * Math.sin(phi);
+      const z = r * Math.cos(phi);
+      const y = baseRow - f * treeHeight + z * TILT;
+      const alpha = Math.sin(clamp(f / 1.05, 0, 1) * Math.PI) * 0.62 * fade;
+      if (alpha < 0.08) continue;
+      put(x, y, dustGlyph[i], `hsla(${Math.round(dustHue[i])},62%,84%,${alpha.toFixed(2)})`, z);
+    }
+  }
+
+  function drawGreeting(t, haloBucket) {
+    if (t < 11.4) return;
+    const fade = easeOutCubic(clamp((t - 11.4) / 0.85, 0, 1));
+    const lines = ['HAPPY', 'CHRISTMAS'];
+    const gap = 2;
+    const topRow = Math.max(2, Math.round(rows * 0.04));
+
+    for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+      const word = lines[lineIdx];
+      const totalW = word.length * 5 + (word.length - 1) * gap;
+      const startCol = Math.round(cx - totalW * 0.5);
+      const startRow = topRow + lineIdx * 9;
+
+      for (let li = 0; li < word.length; li++) {
+        const bitmap = FONT_PLAY[word[li]];
+        if (!bitmap) continue;
+        const ox = startCol + li * (5 + gap);
+        for (let by = 0; by < 7; by++) {
+          const rowStr = bitmap[by];
+          for (let bx = 0; bx < 5; bx++) {
+            if (rowStr[bx] !== '1') continue;
+            const cc = ox + bx;
+            const rr = startRow + by;
+            const h = hash2i(cc, rr, haloBucket);
+            if (fade < 0.99 && h > fade) continue;
+            const pulse = 0.5 + 0.5 * Math.sin(t * 2.8 + cc * 0.16 + rr * 0.24);
+            const code = h > 0.82 ? 42 : (pulse > 0.55 ? 64 : 35);
+            const light = Math.round(lerp(72, 95, pulse * 0.65 + h * 0.35));
+            put(cc, rr, code, `hsla(44,62%,${light}%,${fade.toFixed(2)})`, 260);
+          }
+        }
+      }
+    }
+
+    sprinkleHalo(cx, topRow + 7.5, 22, 44, 55, 82, 0.35 * fade, haloBucket);
+  }
+
+  // =========================================================================
+  // FRAME RENDERING & BLOOM
+  // =========================================================================
+  function flushGrid() {
+    offCtx.clearRect(0, 0, W, H);
+    offCtx.font = fontStr;
+    offCtx.textAlign = 'center';
+    offCtx.textBaseline = 'middle';
+
+    let lastColor = '';
+    const size = totalCols * rows;
+    for (let idx = 0; idx < size; idx++) {
+      const code = charBuf[idx];
+      if (code === 0) continue;
+      const colStr = colorBuf[idx];
+      if (colStr !== lastColor) {
+        offCtx.fillStyle = colStr;
+        lastColor = colStr;
+      }
+      const r = (idx / totalCols) | 0;
+      const c = idx - r * totalCols;
+      offCtx.fillText(String.fromCharCode(code), originX + (c + 0.5) * CW, originY + (r + 0.5) * CH);
+    }
+
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.drawImage(offCanvas, 0, 0, W, H);
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+    ctx.globalAlpha = 0.40;
+    ctx.filter = `blur(${(PW * 0.006).toFixed(1)}px)`;
+    ctx.drawImage(offCanvas, 0, 0, W, H);
+
+    ctx.globalAlpha = 0.12;
+    ctx.filter = `blur(${(PW * 0.020).toFixed(1)}px)`;
+    ctx.drawImage(offCanvas, 0, 0, W, H);
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // FILM STATE MACHINE & INTERACTION
+  // =========================================================================
+  let state = 'start';
+  let filmT = 0;
+  let lastPerf = performance.now();
+  let snowClock = 0;
+
+  function startOrReplay() {
+    initAudio();
+    resetAudioTimeline();
+    filmT = 0;
+    state = 'playing';
+    lastPerf = performance.now();
+  }
+
+  function togglePause() {
+    if (state === 'playing') {
+      state = 'paused';
+      if (audioCtx && audioCtx.state === 'running') audioCtx.suspend();
+    } else if (state === 'paused') {
+      state = 'playing';
+      lastPerf = performance.now();
+      if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+    }
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    if (state === 'start') {
+      startOrReplay();
+    } else if (state === 'playing' && filmT >= 12.0) {
+      startOrReplay();
+    }
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Space') {
+      e.preventDefault();
+      if (state === 'start') startOrReplay();
+      else togglePause();
+    } else if (e.code === 'Enter') {
+      if (state === 'start') {
+        e.preventDefault();
+        startOrReplay();
+      }
+    } else if (e.code === 'KeyR') {
+      e.preventDefault();
+      startOrReplay();
+    }
+  });
+
+  // =========================================================================
+  // MAIN LOOP
+  // =========================================================================
+  function frame(now) {
+    const dt = Math.min((now - lastPerf) / 1000, 0.05);
+    lastPerf = now;
+
+    if (state === 'start') {
+      snowClock += dt;
+      clearGrid();
+      drawStartScreen(snowClock);
+      flushGrid();
+    } else if (state === 'playing') {
+      filmT += dt;
+      snowClock += dt;
+      processAudioCues(filmT);
+
+      const rot = filmT * 0.5;
+      const haloBucket = Math.floor(filmT * 9);
+
+      clearGrid();
+      computeDeerMask(filmT);
+
+      drawSnow(snowClock);
+      drawStageDisc(filmT, rot);
+      drawTrunk(filmT);
+      drawTreeAndBaubles(filmT, rot);
+      drawDust(filmT, rot);
+      drawGrowthRing(filmT, haloBucket);
+      drawLightsAndComets(filmT, rot, haloBucket);
+      drawGifts(filmT, rot);
+      drawReindeer(filmT);
+      drawStar(filmT, haloBucket);
+      drawFallingLight(filmT, haloBucket);
+      drawGreeting(filmT, haloBucket);
+
+      flushGrid();
+    }
+
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
